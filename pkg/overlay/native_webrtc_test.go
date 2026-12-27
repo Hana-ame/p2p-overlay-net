@@ -22,6 +22,7 @@ type fakeLighthouse struct {
 	t           *testing.T
 	upgrader    websocket.Upgrader
 	mu          sync.Mutex
+	writeMu     sync.Mutex
 	conn        *websocket.Conn
 	registerCh  chan map[string]any
 	signalCh    chan map[string]any
@@ -81,6 +82,8 @@ func (fl *fakeLighthouse) writeToNative(msg map[string]any) {
 	conn := fl.conn
 	fl.mu.Unlock()
 	if conn != nil {
+		fl.writeMu.Lock()
+		defer fl.writeMu.Unlock()
 		_ = conn.WriteJSON(msg)
 	}
 }
