@@ -3,6 +3,7 @@ package overlay
 import (
 	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
 	"time"
 )
@@ -242,6 +243,10 @@ func (r *Router) ForwardOrDeliverFrom(rawPacket []byte, from TransportLink, now 
 // PackSignalingPacket encodes and Deflate-compresses a SignalingEnvelope into a ready-to-send
 // <=1200-byte Overlay Packet (PacketTypeSignaling).
 func PackSignalingPacket(srcID, dstID NodeID, env SignalingEnvelope) ([]byte, error) {
+	// Strip bulky a=rtpmap/fmtp/rtcp-fb/extmap lines before compressing so a typical
+	// browser SDP fits comfortably inside a single 1200-byte overlay packet.
+	env.SDP = CompactSignalingSDP(env.SDP)
+	env.Candidate = strings.TrimSpace(env.Candidate)
 	rawJSON, err := json.Marshal(env)
 	if err != nil {
 		return nil, err
