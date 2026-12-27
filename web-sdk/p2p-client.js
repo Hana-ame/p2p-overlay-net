@@ -289,7 +289,7 @@ export class BrowserOverlayPeer {
 
       case "request-hole-punch": {
         const useLighthouse = !this._hasRelayLink && this._ws && this._ws.readyState === WebSocket.OPEN;
-        this._startBackgroundHolePunch(msg.targetPeerId, useLighthouse);
+        this._startBackgroundHolePunch(msg.targetPeerId, useLighthouse, false);
         break;
       }
 
@@ -303,7 +303,7 @@ export class BrowserOverlayPeer {
         // to Lighthouse cold-start signaling when a Lighthouse connection exists.
         if (this._ws && this._ws.readyState === WebSocket.OPEN && msg.targetPeerId) {
           if (!this.peerConnections.has(msg.targetPeerId)) {
-            this._startBackgroundHolePunch(msg.targetPeerId, true);
+            this._startBackgroundHolePunch(msg.targetPeerId, true, false);
           }
         }
         break;
@@ -311,7 +311,7 @@ export class BrowserOverlayPeer {
     }
   }
 
-  async _startBackgroundHolePunch(targetPeerId, viaLighthouse = false) {
+  async _startBackgroundHolePunch(targetPeerId, viaLighthouse = false, asRelayLink = false) {
     if (this.peerConnections.has(targetPeerId)) return;
 
     let pc;
@@ -330,7 +330,9 @@ export class BrowserOverlayPeer {
       ordered: false,
       maxRetransmits: 0,
     });
-    this.attachDataChannel(targetPeerId, dc, true);
+    // Cold-start channel to a SuperNode is the relay link; peer-to-peer punched
+    // channels are direct links (must not override defaultRelayPeerId).
+    this.attachDataChannel(targetPeerId, dc, asRelayLink);
 
     pc.onicecandidate = (ev) => {
       if (ev.candidate) {
@@ -381,8 +383,6 @@ export class BrowserOverlayPeer {
           this._sendSignal(fromPeerId, { action: "candidate", candidate: ev.candidate }, !pc._inband);
         }
       };
-    } else {
-      pc._inband = inband;
     }
 
     if (signal.action === "offer") {
@@ -470,8 +470,8 @@ export class BrowserOverlayPeer {
               this.iceServers = [{ urls: `stun:${msg.stun_udp}` }];
             }
             if (Array.isArray(msg.seeds) && msg.seeds.length > 0 && msg.seeds[0].role === "supernode") {
-              // Cold-start: connect to the first SuperNode seed
-              this._startBackgroundHolePunch(msg.seeds[0].node_id, true);
+              // Cold-start: connect to the first SuperNode seed (relay link)
+              this._startBackgroundHolePunch(msg.seeds[0].node_id, true, true);
             }
           } else if (msg.type === "signal" && msg.from_id && msg.signal) {
             this._handleIncomingSignaling(msg.from_id, msg.signal, false);

@@ -45,7 +45,7 @@ func (l *Listener) handleLighthouseSignal(fromHex string, raw json.RawMessage) {
 	}
 	switch sig.Action {
 	case "offer":
-		l.handleWebRTCOffer(fromID, sig.SDP)
+		l.handleWebRTCOffer(fromID, sig.SDP, nil)
 	case "candidate":
 		if cand := parseCandidateString(sig.Candidate); cand != "" {
 			l.addWebRTCCandidate(fromID, webrtc.ICECandidateInit{Candidate: cand})
@@ -73,7 +73,12 @@ func parseCandidateString(raw json.RawMessage) string {
 // handleWebRTCOffer answers a Browser Peer's cold-start SDP offer with Pion WebRTC.
 // The answer is sent with all ICE candidates gathered (non-trickle) so a single
 // answer message is enough; browser candidates keep trickling in via "candidate".
-func (l *Listener) handleWebRTCOffer(fromID overlay.NodeID, sdp string) {
+// signalReply sends an answer/candidate back to the offering peer. reply == nil means
+// "use the Lighthouse WebSocket" (cold-start path); the in-band path supplies an
+// overlay SIGNALING packet reply so hot-path hole punching also works with Lighthouse down.
+type signalReply func(action, sdp string) error
+
+func (l *Listener) handleWebRTCOffer(fromID overlay.NodeID, sdp string, reply signalReply) {
 	if sdp == "" || l.rtcAPI == nil {
 		return
 	}
@@ -143,10 +148,15 @@ func (l *Listener) handleWebRTCOffer(fromID overlay.NodeID, sdp string) {
 	if local == nil {
 		return
 	}
-	_ = l.sendSignalTo(fromID.String(), map[string]any{
-		"action": "answer",
-		"sdp":    local.SDP,
-	})
+	if reply == nil {
+		reply = func(action, s string) error {
+			return l.sendSignalTo(fromID.String(), map[string]any{
+				"action": action,
+				"sdp":    s,
+			})
+		}
+	}
+	_ = reply("answer", local.SDP)
 }
 
 func (l *Listener) addWebRTCCandidate(fromID overlay.NodeID, init webrtc.ICECandidateInit) {

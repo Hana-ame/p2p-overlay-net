@@ -656,6 +656,13 @@ func (l *Listener) processInboundFrame(frame inboundFrame) {
 			return
 		}
 		switch env.Action {
+		case "offer":
+			// Browser Peer offered via in-band SIGNALING (through the relay mesh): answer
+			// in-band as well so hole punching still completes if Lighthouse is offline.
+			srcID := hdr.SrcNodeID
+			go l.handleWebRTCOffer(srcID, env.SDP, func(action, sdp string) error {
+				return l.sendInbandSignaling(srcID, overlay.SignalingEnvelope{Action: action, SDP: sdp})
+			})
 		case "udp_probe":
 			if env.UDPAddr != "" {
 				if err := l.AddDirectUDPLink(hdr.SrcNodeID, env.UDPAddr); err == nil {
@@ -777,6 +784,21 @@ func (l *Listener) sendHolePunchAck(targetID overlay.NodeID) {
 	if err == nil && link != nil {
 		_ = link.SendRaw(pkt)
 	}
+}
+
+func (l *Listener) sendInbandSignaling(targetID overlay.NodeID, env overlay.SignalingEnvelope) error {
+	pkt, err := overlay.PackSignalingPacket(l.identity.NodeID, targetID, env)
+	if err != nil {
+		return err
+	}
+	link, _, err := l.router.SelectLink(targetID)
+	if err != nil {
+		return err
+	}
+	if link == nil {
+		return errors.New("native: no link available for in-band signaling")
+	}
+	return link.SendRaw(pkt)
 }
 
 // advertisedUDPAddr returns the externally reachable UDP endpoint we advertise in
