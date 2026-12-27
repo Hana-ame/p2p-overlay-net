@@ -4,9 +4,12 @@
 // protocol core into WebAssembly so Browser Web Workers can optionally run the exact
 // same Go protocol primitives alongside the native JS zero-dependency fallback engine.
 //
-// Exposed global: `OverlayWasm` with functions:
+// Exposed global: `OverlayWasm` with functions (all inputs/outputs are Web-compatible
+// strings, numbers, plain objects or Uint8Array; on error a function returns `null` and
+// stores the message in `OverlayWasmLastError`):
 //
 //	generateNodeID() -> hex string (Ed25519 -> 64-bit Crypto-ID)
+//	deriveNodeID(pubKeyBytes) -> hex string
 //	encodeHeader(srcHex, dstHex, packetType, ttl, flags) -> Uint8Array (20 bytes)
 //	decodeHeader(packetBytes) -> {magic, version, type, ttl, flags, srcNodeId, dstNodeId}
 //	decrementTTLInPlace(packetBytes) -> dstNodeId hex (mutates packet in place)
@@ -15,6 +18,7 @@
 //	packSignaling(srcHex, dstHex, action, sdp, candidate, udpAddr) -> Uint8Array packet
 //	compressSignaling(text) -> Uint8Array raw-deflate bytes
 //	decompressSignaling(bytes) -> string
+//	hexEncode(bytes) -> hex string
 package main
 
 import (
@@ -25,9 +29,11 @@ import (
 	"github.com/p2p-overlay-net/overlay/pkg/overlay"
 )
 
+var lastError = ""
+
 func bytesFromJS(v js.Value) ([]byte, error) {
 	if v.Type() != js.TypeObject {
-		return nil, errors.New("wasm-core: expected Uint8Array or ArrayBuffer")
+		return nil, errors.New("expected Uint8Array or ArrayBuffer")
 	}
 	if v.InstanceOf(js.Global().Get("Uint8Array")) {
 		b := make([]byte, v.Get("byteLength").Int())
@@ -40,7 +46,14 @@ func bytesFromJS(v js.Value) ([]byte, error) {
 		js.CopyBytesToGo(b, u)
 		return b, nil
 	}
-	return nil, errors.New("wasm-core: expected Uint8Array or ArrayBuffer")
+	return nil, errors.New("expected Uint8Array or ArrayBuffer")
+}
+
+func uint8View(v js.Value) js.Value {
+	if v.InstanceOf(js.Global().Get("ArrayBuffer")) {
+		return js.Global().Get("Uint8Array").New(v)
+	}
+	return v
 }
 
 func bytesToJS(b []byte) js.Value {
@@ -55,16 +68,31 @@ func parseHexID(s string) (overlay.NodeID, error) {
 	return overlay.ParseNodeID(s)
 }
 
+// jsFunc adapts a Go function returning (any, error) to syscall/js' FuncOf signature.
+// On error it records OverlayWasmLastError and returns null so the Worker can detect it.
+func jsFunc(fn func(args []js.Value) (any, error)) js.Func {
+	return js.FuncOf(func(_ js.Value, args []js.Value) any {
+		res, err := fn(args)
+		if err != nil {
+			lastError = err.Error()
+			js.Global().Set("OverlayWasmLastError", lastError)
+			return js.Null()
+		}
+		lastError = ""
+		return res
+	})
+}
+
 func main() {
 	api := map[string]any{
-		"generateNodeID": js.FuncOf(func(this js.Value, args []js.Value) (any, error) {
+		"generateNodeID": jsFunc(func(args []js.Value) (any, error) {
 			id, err := overlay.GenerateIdentity()
 			if err != nil {
 				return nil, err
 			}
 			return id.NodeID.String(), nil
 		}),
-		"deriveNodeID": js.FuncOf(func(this js.Value, args []js.Value) (any, error) {
+		"deriveNodeID": jsFunc(func(args []js.Value) (any, error) {
 			if len(args) < 1 {
 				return nil, errors.New("deriveNodeID(pubKeyBytes)")
 			}
@@ -74,7 +102,7 @@ func main() {
 			}
 			return overlay.DeriveNodeID(pub).String(), nil
 		}),
-		"encodeHeader": js.FuncOf(func(this js.Value, args []js.Value) (any, error) {
+		"encodeHeader": jsFunc(func(args []js.Value) (any, error) {
 			if len(args) < 5 {
 				return nil, errors.New("encodeHeader(srcHex, dstHex, packetType, ttl, flags)")
 			}
@@ -101,7 +129,7 @@ func main() {
 			}
 			return bytesToJS(out), nil
 		}),
-		"decodeHeader": js.FuncOf(func(this js.Value, args []js.Value) (any, error) {
+		"decodeHeader": jsFunc(func(args []js.Value) (any, error) {
 			if len(args) < 1 {
 				return nil, errors.New("decodeHeader(packetBytes)")
 			}
@@ -123,7 +151,7 @@ func main() {
 				"dstNodeId": hdr.DstNodeID.String(),
 			}, nil
 		}),
-		"decrementTTLInPlace": js.FuncOf(func(this js.Value, args []js.Value) (any, error) {
+		"decrementTTLInPlace": jsFunc(func(args []js.Value) (any, error) {
 			if len(args) < 1 {
 				return nil, errors.New("decrementTTLInPlace(packetBytes)")
 			}
@@ -136,10 +164,13 @@ func main() {
 				return nil, err
 			}
 			// Copy the mutated header back into the caller's JS typed array.
-			js.CopyBytesToJS(args[0], raw)
+			view := uint8View(args[0])
+			if view.InstanceOf(js.Global().Get("Uint8Array")) {
+				js.CopyBytesToJS(view, raw)
+			}
 			return dst.String(), nil
 		}),
-		"seal": js.FuncOf(func(this js.Value, args []js.Value) (any, error) {
+		"seal": jsFunc(func(args []js.Value) (any, error) {
 			if len(args) < 4 {
 				return nil, errors.New("seal(secret, srcHex, dstHex, kcpFrame)")
 			}
@@ -165,7 +196,7 @@ func main() {
 			}
 			return bytesToJS(ct), nil
 		}),
-		"open": js.FuncOf(func(this js.Value, args []js.Value) (any, error) {
+		"open": jsFunc(func(args []js.Value) (any, error) {
 			if len(args) < 4 {
 				return nil, errors.New("open(secret, srcHex, dstHex, cipherFrame)")
 			}
@@ -191,7 +222,7 @@ func main() {
 			}
 			return bytesToJS(pt), nil
 		}),
-		"packSignaling": js.FuncOf(func(this js.Value, args []js.Value) (any, error) {
+		"packSignaling": jsFunc(func(args []js.Value) (any, error) {
 			if len(args) < 3 {
 				return nil, errors.New("packSignaling(srcHex, dstHex, action, sdp, candidate, udpAddr)")
 			}
@@ -219,7 +250,7 @@ func main() {
 			}
 			return bytesToJS(pkt), nil
 		}),
-		"compressSignaling": js.FuncOf(func(this js.Value, args []js.Value) (any, error) {
+		"compressSignaling": jsFunc(func(args []js.Value) (any, error) {
 			if len(args) < 1 {
 				return nil, errors.New("compressSignaling(text)")
 			}
@@ -229,7 +260,7 @@ func main() {
 			}
 			return bytesToJS(out), nil
 		}),
-		"decompressSignaling": js.FuncOf(func(this js.Value, args []js.Value) (any, error) {
+		"decompressSignaling": jsFunc(func(args []js.Value) (any, error) {
 			if len(args) < 1 {
 				return nil, errors.New("decompressSignaling(bytes)")
 			}
@@ -239,7 +270,7 @@ func main() {
 			}
 			return overlay.DecompressSignalingSDP(raw)
 		}),
-		"hexEncode": js.FuncOf(func(this js.Value, args []js.Value) (any, error) {
+		"hexEncode": jsFunc(func(args []js.Value) (any, error) {
 			if len(args) < 1 {
 				return nil, errors.New("hexEncode(bytes)")
 			}
@@ -252,6 +283,7 @@ func main() {
 	}
 
 	js.Global().Set("OverlayWasm", js.ValueOf(api))
+	js.Global().Set("OverlayWasmLastError", "")
 	id, _ := overlay.GenerateIdentity()
 	js.Global().Set("OverlayWasmNodeID", id.NodeID.String())
 	select {}
