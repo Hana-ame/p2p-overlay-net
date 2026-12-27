@@ -10,7 +10,6 @@ import (
 	"errors"
 	"io"
 	"strings"
-	"sync/atomic"
 
 	"golang.org/x/crypto/chacha20poly1305"
 	"golang.org/x/crypto/curve25519"
@@ -19,8 +18,7 @@ import (
 // E2EESession provides end-to-end authenticated encryption between two peers
 // so intermediate Native Peer relays only ever see ciphertext.
 type E2EESession struct {
-	aead    cipher.AEAD
-	txSeq   atomic.Uint64
+	aead      cipher.AEAD
 	sharedKey [32]byte
 }
 
@@ -66,34 +64,29 @@ func NewZeroRTTSession(nodeA, nodeB NodeID, networkSecret string) (*E2EESession,
 	return NewE2EESessionFromSharedSecret(material)
 }
 
-// Seal encrypts plaintext using the 20-byte Overlay Header as Additional Authenticated Data (AAD)
-// (masking mutable TTL and Relay flags so intermediate relays do not break the AEAD tag).
-// Because the 8-byte nonce prefix is embedded, maximum overhead is 16B Poly1305 tag (or 8B nonce + 8B tag).
-// Here we derive the 12-byte nonce deterministically from (SrcNodeID || Counter) and prepend a 0-byte overhead
-// when using the KCP sn/ts or an explicit 16-byte Poly1305 tag.
+// Seal encrypts a KCP frame with ChaCha20-Poly1305 (IETF) using the exact wire layout
+// implemented by web-sdk/kcp-engine.js (class ZeroRTTE2EE):
+//
+//	ciphertext  = plaintext[0:16] || AEAD.Seal(key, nonce, plaintext[16:], aad)
+//	nonce[0:4]  = big-endian low 32 bits of SrcNodeID
+//	nonce[4:12] = plaintext[8:16] (KCP ts || sn), with nonce[4] ^= plaintext[4] (KCP cmd)
+//	              so ACK and PUSH frames can never share the same (key, nonce) pair
+//	aad         = SrcNodeID(8B BE) || DstNodeID(8B BE) || plaintext[0:16]
+//
+// The first 16 bytes of the KCP header stay in clear so a stateless receiver can rebuild
+// the nonce, but they are authenticated through the AAD: tampering with cmd/frg/wnd/ts/sn
+// makes Open fail. Expansion overhead is exactly 16 bytes (the Poly1305 tag), so
+// 20B Overlay + 16B tag + 24B KCP header + 1140B MSS = 1200B MTU.
 func (s *E2EESession) Seal(srcID, dstID NodeID, plaintext []byte) ([]byte, error) {
-	var nonce [12]byte
-	binary.BigEndian.PutUint32(nonce[0:4], uint32(srcID))
-	// For stateless datagram decryption across out-of-order WebRTC packets, we derive nonce[4:12]
-	// from the first 8 bytes of the KCP header (conv + cmd/frg/wnd or ts/sn) when len >= 16,
-	// ensuring exact 16-byte AEAD expansion (24B KCP + 16B Tag + 1140B Data = 1180B).
-	if len(plaintext) >= 16 {
-		copy(nonce[4:12], plaintext[8:16]) // KCP ts (4B) + sn (4B)
-	} else {
-		seq := s.txSeq.Add(1)
-		binary.BigEndian.PutUint64(nonce[4:12], seq)
+	if len(plaintext) < 16 {
+		return nil, errors.New("e2ee: frame shorter than 16-byte header carrier")
 	}
-
-	aad := makeAAD(srcID, dstID)
-	// Encrypt plaintext[16:] while leaving KCP header bytes [0:16] as plaintext nonce carrier,
-	// or encrypt all and append 16B tag when nonce is deterministic.
-	if len(plaintext) >= 16 {
-		out := make([]byte, 16, len(plaintext)+chacha20poly1305.Overhead)
-		copy(out[:16], plaintext[:16])
-		out = s.aead.Seal(out, nonce[:], plaintext[16:], aad[:])
-		return out, nil
-	}
-	return nil, errors.New("e2ee: frame shorter than 16-byte header carrier")
+	nonce := frameNonce(srcID, plaintext)
+	aad := frameAAD(srcID, dstID, plaintext)
+	out := make([]byte, 16, len(plaintext)+chacha20poly1305.Overhead)
+	copy(out, plaintext[:16])
+	out = s.aead.Seal(out, nonce[:], plaintext[16:], aad[:])
+	return out, nil
 }
 
 // Open verifies and decrypts an E2EE frame produced by Seal.
@@ -101,32 +94,39 @@ func (s *E2EESession) Open(srcID, dstID NodeID, ciphertext []byte) ([]byte, erro
 	if len(ciphertext) < 16+chacha20poly1305.Overhead {
 		return nil, errors.New("e2ee: ciphertext too short")
 	}
-	var nonce [12]byte
-	binary.BigEndian.PutUint32(nonce[0:4], uint32(srcID))
-	copy(nonce[4:12], ciphertext[8:16])
-
-	aad := makeAAD(srcID, dstID)
+	nonce := frameNonce(srcID, ciphertext)
+	aad := frameAAD(srcID, dstID, ciphertext)
 	decryptedTail, err := s.aead.Open(nil, nonce[:], ciphertext[16:], aad[:])
 	if err != nil {
 		return nil, err
 	}
-	out := make([]byte, 16+len(decryptedTail))
-	copy(out[:16], ciphertext[:16])
-	copy(out[16:], decryptedTail)
+	out := make([]byte, 0, 16+len(decryptedTail))
+	out = append(out, ciphertext[:16]...)
+	out = append(out, decryptedTail...)
 	return out, nil
 }
 
-func makeAAD(srcID, dstID NodeID) [16]byte {
-	var aad [16]byte
+func frameNonce(srcID NodeID, frame []byte) [12]byte {
+	var nonce [12]byte
+	binary.BigEndian.PutUint32(nonce[0:4], uint32(srcID))
+	copy(nonce[4:12], frame[8:16])
+	nonce[4] ^= frame[4] // mix KCP command byte to separate ACK / PUSH nonce spaces
+	return nonce
+}
+
+func frameAAD(srcID, dstID NodeID, frame []byte) [32]byte {
+	var aad [32]byte
 	binary.BigEndian.PutUint64(aad[0:8], uint64(srcID))
 	binary.BigEndian.PutUint64(aad[8:16], uint64(dstID))
+	copy(aad[16:32], frame[:16])
 	return aad
 }
 
-// CompressSignalingSDP strips unnecessary audio/video/extmap lines from a WebRTC SDP
-// and compresses it with raw Deflate (BestCompression) so a 2KB~4KB SDP shrinks to
-// ~300-500 bytes and fits comfortably inside a single 1180-byte SIGNALING packet.
-func CompressSignalingSDP(rawSDP string) ([]byte, error) {
+// CompactSignalingSDP strips unnecessary audio/video/extmap lines from a WebRTC SDP
+// (or any line-oriented signaling text) so the payload stays inside one 1180-byte packet.
+// The exact line filter + trailing newline rule is mirrored by compactSignalingSDP() in
+// web-sdk/kcp-engine.js.
+func CompactSignalingSDP(rawSDP string) string {
 	var stripped strings.Builder
 	for _, line := range strings.Split(rawSDP, "\n") {
 		trimmed := strings.TrimSpace(line)
@@ -143,13 +143,20 @@ func CompressSignalingSDP(rawSDP string) ([]byte, error) {
 		stripped.WriteString(trimmed)
 		stripped.WriteByte('\n')
 	}
+	return stripped.String()
+}
 
+// CompressSignalingSDP strips audio/video SDP lines and compresses the result with raw
+// Deflate (BestCompression) so a 2KB~4KB SDP shrinks to ~300-500 bytes and fits inside
+// a single 1180-byte SIGNALING packet. Browser peers use CompressionStream("deflate-raw"),
+// which produces the exact same DEFLATE stream format accepted here.
+func CompressSignalingSDP(rawSDP string) ([]byte, error) {
 	var buf bytes.Buffer
 	zw, err := flate.NewWriter(&buf, flate.BestCompression)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := zw.Write([]byte(stripped.String())); err != nil {
+	if _, err := zw.Write([]byte(CompactSignalingSDP(rawSDP))); err != nil {
 		return nil, err
 	}
 	if err := zw.Close(); err != nil {
@@ -158,7 +165,7 @@ func CompressSignalingSDP(rawSDP string) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// DecompressSignalingSDP inflates a compressed SIGNALING payload back into an SDP string.
+// DecompressSignalingSDP inflates a raw-Deflate compressed SIGNALING payload back into text.
 func DecompressSignalingSDP(compressed []byte) (string, error) {
 	zr := flate.NewReader(bytes.NewReader(compressed))
 	defer zr.Close()

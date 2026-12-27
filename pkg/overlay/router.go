@@ -153,11 +153,37 @@ func (r *Router) SelectLink(dstID NodeID) (TransportLink, bool, error) {
 	return relay, true, nil
 }
 
+// PeekLink returns the currently preferred link for dstID without mutating routes or
+// triggering hole punching. It is used by the KCP ticker/Write path to sample the
+// transport bufferedAmount for the 3-level backpressure valve.
+func (r *Router) PeekLink(dstID NodeID) (TransportLink, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if entry := r.routes[dstID]; entry != nil {
+		if entry.DirectLink != nil {
+			return entry.DirectLink, false
+		}
+		if entry.RelayLink != nil {
+			return entry.RelayLink, true
+		}
+	}
+	if r.defaultRelay != nil {
+		return r.defaultRelay, true
+	}
+	return nil, false
+}
+
 // ForwardOrDeliver inspects only the 20-byte Overlay Header.
 //   - If DstNodeID == selfID, returns (true, nil) so the caller delivers the payload locally.
 //   - If DstNodeID != selfID and isSuperNode == true, applies the per-SrcNodeID Token Bucket
 //     rate limiter, decrements TTL in-place (zero copy), and forwards the raw packet to the next hop.
 func (r *Router) ForwardOrDeliver(rawPacket []byte, now time.Time) (deliverLocal bool, err error) {
+	return r.ForwardOrDeliverFrom(rawPacket, nil, now)
+}
+
+// ForwardOrDeliverFrom is ForwardOrDeliver with knowledge of the link the packet arrived on,
+// so a super node relay never bounces a packet straight back to the sender link.
+func (r *Router) ForwardOrDeliverFrom(rawPacket []byte, from TransportLink, now time.Time) (deliverLocal bool, err error) {
 	if len(rawPacket) < OverlayHeaderSize {
 		return false, ErrPacketTooShort
 	}
@@ -196,6 +222,14 @@ func (r *Router) ForwardOrDeliver(rawPacket []byte, now time.Time) (deliverLocal
 	}
 	if nextHop == nil {
 		nextHop = r.defaultRelay
+	}
+	if from != nil && nextHop != nil && nextHop.ID() == from.ID() {
+		// Never bounce a relayed packet back out of the same link it arrived on.
+		if r.defaultRelay != nil && r.defaultRelay.ID() != from.ID() {
+			nextHop = r.defaultRelay
+		} else {
+			nextHop = nil
+		}
 	}
 	r.mu.RUnlock()
 

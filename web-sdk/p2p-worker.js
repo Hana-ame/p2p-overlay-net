@@ -20,9 +20,12 @@ import {
   compactSignalingSDP,
   ZeroRTTE2EE,
   KCPConnection,
+  deflateRaw,
+  inflateRaw,
 } from "./kcp-engine.js";
 
 let selfNodeId = "0000000000000001";
+let clusterSecret = "default-p2p-overlay-cluster-secret";
 let defaultRelayPeerId = null;
 
 /** @type {Map<string, {dc?: RTCDataChannel, port?: MessagePort, bufferedAmount: number, type: 'direct'|'relay'}>} */
@@ -42,7 +45,7 @@ function getOrCreateSession(remoteNodeId) {
   if (sess) return sess;
 
   const conv = Number((toNodeIdBigInt(selfNodeId) ^ toNodeIdBigInt(normId)) & 0x7fffffffn) || 1;
-  const e2ee = new ZeroRTTE2EE(selfNodeId, normId);
+  const e2ee = new ZeroRTTE2EE(selfNodeId, normId, clusterSecret);
 
   const kcp = new KCPConnection(
     conv,
@@ -194,15 +197,9 @@ function handleInboundRawPacket(rawBuffer, fromLinkPeerId) {
     }
 
     case PacketType.SIGNALING: {
-      const text = new TextDecoder().decode(decoded.payload);
-      try {
-        const sig = JSON.parse(text);
-        self.postMessage({
-          type: "inband-signaling",
-          fromPeerId: srcPeerId,
-          signal: sig,
-        });
-      } catch (_) {}
+      // Go PackSignalingPacket compresses the JSON envelope with raw Deflate and sets
+      // FlagCompressed. Handle both compressed (Go & our worker) and raw JSON.
+      handleSignalingPayload(decoded, srcPeerId);
       break;
     }
 
@@ -227,6 +224,65 @@ function handleInboundRawPacket(rawBuffer, fromLinkPeerId) {
   }
 }
 
+async function handleSignalingPayload(decoded, srcPeerId) {
+  try {
+    let payload = decoded.payload;
+    if ((decoded.flags & HeaderFlags.COMPRESSED) !== 0) {
+      payload = await inflateRaw(payload);
+    }
+    const text = new TextDecoder().decode(payload);
+    const env = JSON.parse(text);
+    // Normalize Go SignalingEnvelope short keys (a/sdp/cand/udp) to the client's names.
+    const sig = {
+      action: env.action || env.a || "",
+      sdp: env.sdp,
+      candidate: env.candidate || env.cand,
+      udp: env.udp,
+    };
+    self.postMessage({
+      type: "inband-signaling",
+      fromPeerId: srcPeerId,
+      signal: sig,
+    });
+  } catch (_) {
+    // Malformed signaling payload: ignore.
+  }
+}
+
+async function sendInbandSignaling(dstPeerId, rawSignal) {
+  const signalObj = { ...rawSignal };
+  if (signalObj.sdp) signalObj.sdp = compactSignalingSDP(signalObj.sdp);
+  // Wire-compatible with Go overlay.SignalingEnvelope: {a, sdp, cand, udp}
+  const env = {};
+  if (signalObj.action) env.a = signalObj.action;
+  if (signalObj.sdp) env.sdp = signalObj.sdp;
+  const cand = signalObj.candidate;
+  if (cand) env.cand = typeof cand === "string" ? cand : cand.candidate || "";
+  if (signalObj.udp || signalObj.udpAddr) env.udp = signalObj.udp || signalObj.udpAddr;
+
+  const jsonText = compactSignalingSDP(JSON.stringify(env));
+  const compressed = await deflateRaw(new TextEncoder().encode(jsonText));
+  if (compressed.byteLength > 1180) {
+    self.postMessage({ type: "signal-error", targetPeerId: dstPeerId, reason: "signaling payload exceeds MTU" });
+    return;
+  }
+  const pkt = encodeOverlayPacket(
+    {
+      srcNodeId: selfNodeId,
+      dstNodeId: dstPeerId,
+      type: PacketType.SIGNALING,
+      flags: HeaderFlags.COMPRESSED,
+    },
+    compressed
+  );
+  const relayLink = defaultRelayPeerId ? links.get(defaultRelayPeerId) : links.values().next().value;
+  if (relayLink) {
+    transmitRawOnLink(relayLink, pkt);
+  } else {
+    self.postMessage({ type: "signal-error", targetPeerId: dstPeerId, reason: "no relay link for in-band signaling" });
+  }
+}
+
 function bindTransferredDataChannel(peerId, dc, isRelay) {
   dc.binaryType = "arraybuffer";
   dc.bufferedAmountLowThreshold = 16 * 1024; // 16 KB recovery threshold
@@ -238,7 +294,7 @@ function bindTransferredDataChannel(peerId, dc, isRelay) {
     type: isRelay ? "relay" : "direct",
   };
   links.set(peerId, linkEntry);
-  if (isRelay || !defaultRelayPeerId) {
+  if (isRelay) {
     defaultRelayPeerId = peerId;
   }
 
@@ -272,7 +328,18 @@ self.onmessage = (ev) => {
   switch (data.type) {
     case "init": {
       selfNodeId = formatNodeIdHex(toNodeIdBigInt(data.nodeId));
+      if (data.networkSecret) clusterSecret = data.networkSecret;
       self.postMessage({ type: "ready", nodeId: selfNodeId });
+      break;
+    }
+
+    case "ensure-session": {
+      const peerId = formatNodeIdHex(toNodeIdBigInt(data.peerId));
+      const sess = getOrCreateSession(peerId);
+      if (!sess.punchRequested && peerId !== selfNodeId && !links.has(peerId)) {
+        sess.punchRequested = true;
+        self.postMessage({ type: "request-hole-punch", targetPeerId: peerId });
+      }
       break;
     }
 
@@ -288,7 +355,7 @@ self.onmessage = (ev) => {
           bufferedAmount: 0,
           type: data.isRelay ? "relay" : "direct",
         });
-        if (data.isRelay || !defaultRelayPeerId) {
+        if (data.isRelay) {
           defaultRelayPeerId = peerId;
         }
         if (!data.isRelay && sessions.has(peerId)) {
@@ -312,6 +379,7 @@ self.onmessage = (ev) => {
       const peerId = formatNodeIdHex(toNodeIdBigInt(data.peerId));
       const sess = getOrCreateSession(peerId);
       const bytes = new Uint8Array(data.payload);
+      sess.kcp.current = nowMs();
       sess.kcp.send(bytes);
       sess.kcp.flush();
       break;
@@ -319,23 +387,7 @@ self.onmessage = (ev) => {
 
     case "send-inband-signal": {
       const dstPeerId = formatNodeIdHex(toNodeIdBigInt(data.targetPeerId));
-      const signalObj = { ...data.signal };
-      if (signalObj.sdp) {
-        signalObj.sdp = compactSignalingSDP(signalObj.sdp);
-      }
-      const rawJson = new TextEncoder().encode(JSON.stringify(signalObj));
-      const pkt = encodeOverlayPacket(
-        {
-          srcNodeId: selfNodeId,
-          dstNodeId: dstPeerId,
-          type: PacketType.SIGNALING,
-        },
-        rawJson
-      );
-      const relayLink = defaultRelayPeerId ? links.get(defaultRelayPeerId) : links.values().next().value;
-      if (relayLink) {
-        transmitRawOnLink(relayLink, pkt);
-      }
+      sendInbandSignaling(dstPeerId, data.signal || {});
       break;
     }
   }

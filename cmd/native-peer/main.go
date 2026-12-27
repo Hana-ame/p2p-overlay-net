@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/p2p-overlay-net/overlay/pkg/native"
 	"github.com/p2p-overlay-net/overlay/pkg/overlay"
@@ -47,17 +48,27 @@ func main() {
 		}
 		if *connectUDP != "" {
 			_ = lc.AddDirectUDPLink(targetID, *connectUDP)
+		} else {
+			// Give the Lighthouse a moment to deliver its seed list with the target's UDP endpoint.
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) && lc.PeerUDPAddr(targetID) == "" {
+				time.Sleep(100 * time.Millisecond)
+			}
 		}
 		conn, err := lc.Connect(targetID)
 		if err != nil {
 			log.Fatalf("Connect error: %v", err)
 		}
-		_, _ = conn.Write([]byte(fmt.Sprintf("Hello from Native Peer %s!", lc.NodeID())))
+		_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+		if _, err := conn.Write([]byte(fmt.Sprintf("Hello from Native Peer %s!", lc.NodeID()))); err != nil {
+			log.Fatalf("Write error (no route to %s?): %v", targetID, err)
+		}
 		buf := make([]byte, 2048)
 		n, err := conn.Read(buf)
-		if err == nil {
-			log.Printf("[Client Mode] Received reply from %s: %s", conn.RemoteNodeID(), string(buf[:n]))
+		if err != nil {
+			log.Fatalf("Read error: %v", err)
 		}
+		log.Printf("[Client Mode] Received reply from %s: %s", conn.RemoteNodeID(), string(buf[:n]))
 		return
 	}
 

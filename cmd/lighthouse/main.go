@@ -15,6 +15,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"sort"
 	"sync"
 	"time"
 
@@ -49,17 +50,44 @@ type LighthouseServer struct {
 	mu       sync.RWMutex
 	sessions map[string]*peerSession
 	upgrader websocket.Upgrader
+	stunPort string // UDP port of the Lighthouse STUN reflector ("" if disabled)
 }
 
-func NewLighthouseServer() *LighthouseServer {
+func NewLighthouseServer(stunPort string) *LighthouseServer {
 	s := &LighthouseServer{
 		sessions: make(map[string]*peerSession),
+		stunPort: stunPort,
 		upgrader: websocket.Upgrader{
 			CheckOrigin: func(r *http.Request) bool { return true },
 		},
 	}
 	go s.evictStalePeersLoop()
 	return s
+}
+
+// stunUDPFor returns the "ip:port" of the Lighthouse STUN reflector as reachable from
+// clientIP, or "" when STUN is disabled.
+func (s *LighthouseServer) stunUDPFor(clientIP string) string {
+	if s.stunPort == "" || clientIP == "" {
+		return ""
+	}
+	return net.JoinHostPort(clientIP, s.stunPort)
+}
+
+// normalizeAdvertisedUDPAddr replaces wildcard/empty hosts in a peer's self-reported
+// UDP listen address with the public IP observed by Lighthouse.
+func normalizeAdvertisedUDPAddr(udpAddr, clientIP string) string {
+	if udpAddr == "" {
+		return ""
+	}
+	host, port, err := net.SplitHostPort(udpAddr)
+	if err != nil {
+		return udpAddr
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" || host == "[::]" {
+		host = clientIP
+	}
+	return net.JoinHostPort(host, port)
 }
 
 func (s *LighthouseServer) evictStalePeersLoop() {
@@ -99,6 +127,13 @@ func (s *LighthouseServer) ActiveSeeds(excludeNodeID string) []SeedCandidate {
 		}
 		seeds = append(seeds, sess.info)
 	}
+	// Deterministic order so every peer picks a stable relay candidate.
+	sort.Slice(seeds, func(i, j int) bool {
+		if seeds[i].Role != seeds[j].Role {
+			return seeds[i].Role == "supernode"
+		}
+		return seeds[i].NodeID < seeds[j].NodeID
+	})
 	return seeds
 }
 
@@ -149,7 +184,7 @@ func (s *LighthouseServer) handleWS(w http.ResponseWriter, r *http.Request) {
 					NodeID:   nodeID,
 					Role:     role,
 					PublicIP: clientIP,
-					UDPAddr:  udpAddr,
+					UDPAddr:  normalizeAdvertisedUDPAddr(udpAddr, clientIP),
 					LastSeen: time.Now(),
 				},
 				conn: conn,
@@ -163,6 +198,7 @@ func (s *LighthouseServer) handleWS(w http.ResponseWriter, r *http.Request) {
 				"type":      "welcome",
 				"node_id":   nodeID,
 				"public_ip": clientIP,
+				"stun_udp":  s.stunUDPFor(clientIP),
 				"seeds":     s.ActiveSeeds(nodeID),
 			})
 
@@ -173,9 +209,11 @@ func (s *LighthouseServer) handleWS(w http.ResponseWriter, r *http.Request) {
 					sess.info.LastSeen = time.Now()
 				}
 				s.mu.Unlock()
-				_ = conn.WriteJSON(map[string]any{
-					"type":  "seeds",
-					"seeds": s.ActiveSeeds(registeredID),
+				_ = s.sendTo(registeredID, map[string]any{
+					"type":      "seeds",
+					"public_ip": clientIP,
+					"stun_udp":  s.stunUDPFor(clientIP),
+					"seeds":     s.ActiveSeeds(registeredID),
 				})
 			}
 
@@ -183,18 +221,35 @@ func (s *LighthouseServer) handleWS(w http.ResponseWriter, r *http.Request) {
 			// Cold-start handshake relay ONLY (SDP Offer/Answer/ICE for initial SuperNode join).
 			// Strictly rejects raw data forwarding.
 			targetID, _ := msg["target_id"].(string)
-			if len(raw) > 8192 {
-				continue // Refuse oversized payloads
+			if registeredID == "" || targetID == "" || len(raw) > 8192 {
+				continue // Refuse oversized payloads / unregistered senders
 			}
 			s.mu.RLock()
 			targetSess, ok := s.sessions[targetID]
+			selfSess := s.sessions[registeredID]
 			s.mu.RUnlock()
 			if ok {
 				msg["from_id"] = registeredID
 				_ = targetSess.sendJSON(msg)
+			} else if selfSess != nil {
+				_ = selfSess.sendJSON(map[string]any{
+					"type":      "signal-error",
+					"target_id": targetID,
+					"reason":    "peer offline",
+				})
 			}
 		}
 	}
+}
+
+func (s *LighthouseServer) sendTo(nodeID string, v any) error {
+	s.mu.RLock()
+	sess := s.sessions[nodeID]
+	s.mu.RUnlock()
+	if sess == nil {
+		return nil
+	}
+	return sess.sendJSON(v)
 }
 
 func (s *LighthouseServer) handleSeedsHTTP(w http.ResponseWriter, r *http.Request) {
@@ -203,6 +258,7 @@ func (s *LighthouseServer) handleSeedsHTTP(w http.ResponseWriter, r *http.Reques
 	clientIP, _, _ := net.SplitHostPort(r.RemoteAddr)
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"public_ip": clientIP,
+		"stun_udp":  s.stunUDPFor(clientIP),
 		"seeds":     s.ActiveSeeds(r.URL.Query().Get("node_id")),
 		"timestamp": time.Now().Unix(),
 	})
@@ -210,24 +266,32 @@ func (s *LighthouseServer) handleSeedsHTTP(w http.ResponseWriter, r *http.Reques
 
 // runLightweightSTUN starts a minimal RFC 5389 Binding Request UDP STUN responder
 // so Native and Browser peers can discover their external NAT IP:Port without third-party STUN servers.
-func runLightweightSTUN(udpAddr string) {
+// It returns the bound UDP connection so tests can drive it directly.
+func runLightweightSTUN(udpAddr string) (*net.UDPConn, error) {
 	addr, err := net.ResolveUDPAddr("udp4", udpAddr)
 	if err != nil {
 		log.Printf("[STUN] Resolve error: %v", err)
-		return
+		return nil, err
 	}
 	conn, err := net.ListenUDP("udp4", addr)
 	if err != nil {
 		log.Printf("[STUN] Listen error: %v", err)
-		return
+		return nil, err
 	}
 	log.Printf("[Lighthouse STUN] Listening on UDP %s", conn.LocalAddr())
+	go serveSTUN(conn)
+	return conn, nil
+}
 
+func serveSTUN(conn *net.UDPConn) {
 	buf := make([]byte, 512)
 	const stunMagicCookie uint32 = 0x2112A442
 	for {
 		n, raddr, err := conn.ReadFromUDP(buf)
 		if err != nil || n < 20 {
+			if err != nil {
+				return
+			}
 			continue
 		}
 		// Check STUN Binding Request (0x0001) and magic cookie (0x2112A442)
@@ -267,9 +331,17 @@ func main() {
 	staticDir := flag.String("web", "./web-sdk", "Static directory for Browser Demo")
 	flag.Parse()
 
-	go runLightweightSTUN(*stunAddr)
+	stunPort := ""
+	if *stunAddr != "" {
+		if _, p, err := net.SplitHostPort(*stunAddr); err == nil {
+			stunPort = p
+		}
+		if stunConn, err := runLightweightSTUN(*stunAddr); err == nil {
+			defer stunConn.Close()
+		}
+	}
 
-	srv := NewLighthouseServer()
+	srv := NewLighthouseServer(stunPort)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ws", srv.handleWS)
 	mux.HandleFunc("/api/seeds", srv.handleSeedsHTTP)

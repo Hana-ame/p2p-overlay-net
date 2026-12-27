@@ -5,8 +5,9 @@
 //   - Multi-goroutine Worker Pool (sharded by SrcNodeID) for concurrent KCP + E2EE processing
 //   - sync.Pool 1200-byte packet buffer recycling for zero-allocation relay forwarding
 //   - Dual-stack listeners: Raw UDP socket (Native <-> Native) + WebRTC DataChannel
-//     ({ordered: false, maxRetransmits: 0}) for Browser Peers
-//   - Built-in 0-RTT Stateless Relay + In-band SIGNALING SDP forwarding + Token Bucket rate limiter
+//     ({ordered: false, maxRetransmits: 0}) for Browser Peers (Pion, see webrtc.go)
+//   - Built-in 0-RTT Stateless Relay + in-band SIGNALING SDP forwarding + Token Bucket rate limiter
+//   - Lighthouse client: seed discovery, UDP hole punching, heartbeat, cold-start WebRTC signaling
 package native
 
 import (
@@ -19,13 +20,16 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"os"
 	"runtime"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
 	"github.com/p2p-overlay-net/overlay/pkg/overlay"
+	"github.com/pion/webrtc/v4"
 )
 
 // Config configures a Native Peer node.
@@ -52,6 +56,9 @@ type Conn struct {
 	closed     atomic.Bool
 	closeCh    chan struct{}
 	closeOnce  sync.Once
+
+	readDeadline  atomic.Int64 // unix nanoseconds; 0 means no deadline
+	writeDeadline atomic.Int64
 }
 
 func newConn(localID, remoteID overlay.NodeID, conv uint32, router *overlay.Router, secret string) (*Conn, error) {
@@ -79,14 +86,17 @@ func (c *Conn) sendEncryptedKCPFrame(kcpFrame []byte) {
 		return
 	}
 	link, _, err := c.router.SelectLink(c.remoteID)
+	if err != nil || link == nil {
+		return
+	}
+	// NOTE: this callback runs while KCPSession.mu is held. Never call any
+	// KCPSession method here (Go mutexes are not reentrant) — backpressure is
+	// sampled in Write() and in the 10ms update ticker instead.
+	cipherPayload, err := c.e2ee.Seal(c.localID, c.remoteID, kcpFrame)
 	if err != nil {
 		return
 	}
-	// Update SCTP/transport backpressure valve before sending
-	c.kcp.SetBackpressure(link.BufferedAmount())
-
-	cipherPayload, err := c.e2ee.Seal(c.localID, c.remoteID, kcpFrame)
-	if err != nil {
+	if overlay.OverlayHeaderSize+len(cipherPayload) > overlay.MaxPhysicalMTU {
 		return
 	}
 	pkt := getPacketBuffer(overlay.OverlayHeaderSize + len(cipherPayload))
@@ -114,6 +124,18 @@ func (c *Conn) Write(b []byte) (int, error) {
 	if c.closed.Load() {
 		return 0, io.ErrClosedPipe
 	}
+	if d := c.writeDeadline.Load(); d > 0 && time.Now().UnixNano() > d {
+		return 0, os.ErrDeadlineExceeded
+	}
+	// Resolve the current route first: fail fast when there is no relay/direct link,
+	// and sample the transport bufferedAmount for the 3-level backpressure valve.
+	link, _, err := c.router.SelectLink(c.remoteID)
+	if err != nil {
+		return 0, err
+	}
+	if link != nil {
+		c.kcp.SetBackpressure(link.BufferedAmount())
+	}
 	// Split writes larger than 64KB into chunks that fit comfortably in KCP's window
 	total := 0
 	const maxChunk = overlay.MaxKCPUserPayload * 32
@@ -139,6 +161,19 @@ func (c *Conn) Read(b []byte) (int, error) {
 		c.readBuf = c.readBuf[n:]
 		return n, nil
 	}
+	if c.closed.Load() {
+		return 0, io.EOF
+	}
+	var deadlineCh <-chan time.Time
+	if d := c.readDeadline.Load(); d > 0 {
+		remaining := time.Until(time.Unix(0, d))
+		if remaining <= 0 {
+			return 0, os.ErrDeadlineExceeded
+		}
+		timer := time.NewTimer(remaining)
+		defer timer.Stop()
+		deadlineCh = timer.C
+	}
 	select {
 	case msg, ok := <-c.recvCh:
 		if !ok {
@@ -151,6 +186,8 @@ func (c *Conn) Read(b []byte) (int, error) {
 		return n, nil
 	case <-c.closeCh:
 		return 0, io.EOF
+	case <-deadlineCh:
+		return 0, os.ErrDeadlineExceeded
 	}
 }
 
@@ -163,11 +200,28 @@ func (c *Conn) Close() error {
 	return nil
 }
 
-func (c *Conn) LocalAddr() net.Addr                { return overlayAddr(c.localID) }
-func (c *Conn) RemoteAddr() net.Addr               { return overlayAddr(c.remoteID) }
-func (c *Conn) SetDeadline(t time.Time) error      { return nil }
-func (c *Conn) SetReadDeadline(t time.Time) error  { return nil }
-func (c *Conn) SetWriteDeadline(t time.Time) error { return nil }
+func (c *Conn) LocalAddr() net.Addr         { return overlayAddr(c.localID) }
+func (c *Conn) RemoteAddr() net.Addr        { return overlayAddr(c.remoteID) }
+func (c *Conn) SetDeadline(t time.Time) error {
+	_ = c.SetReadDeadline(t)
+	return c.SetWriteDeadline(t)
+}
+func (c *Conn) SetReadDeadline(t time.Time) error {
+	if t.IsZero() {
+		c.readDeadline.Store(0)
+	} else {
+		c.readDeadline.Store(t.UnixNano())
+	}
+	return nil
+}
+func (c *Conn) SetWriteDeadline(t time.Time) error {
+	if t.IsZero() {
+		c.writeDeadline.Store(0)
+	} else {
+		c.writeDeadline.Store(t.UnixNano())
+	}
+	return nil
+}
 
 type overlayAddr overlay.NodeID
 
@@ -183,6 +237,9 @@ var packetPool = sync.Pool{
 }
 
 func getPacketBuffer(size int) []byte {
+	if size > overlay.MaxPhysicalMTU {
+		size = overlay.MaxPhysicalMTU
+	}
 	bufPtr := packetPool.Get().(*[]byte)
 	return (*bufPtr)[:size]
 }
@@ -199,23 +256,49 @@ type inboundFrame struct {
 	from overlay.TransportLink
 }
 
+// lighthouseSeed mirrors the SeedCandidate JSON pushed by cmd/lighthouse.
+type lighthouseSeed struct {
+	NodeID       string `json:"node_id"`
+	Role         string `json:"role"`
+	PublicIP     string `json:"public_ip"`
+	UDPAddr      string `json:"udp_addr,omitempty"`
+	SignalingURL string `json:"signaling_url,omitempty"`
+	RTTScore     int    `json:"rtt_score_ms"`
+}
+
 // Listener is the Native Peer P2P node and stream listener (`lc = native.Listen(cfg)`).
 type Listener struct {
-	cfg        Config
-	identity   *overlay.CryptoIdentity
-	router     *overlay.Router
-	udpConn    *net.UDPConn
-	wsConn     *websocket.Conn
-	wsMu       sync.Mutex
+	cfg      Config
+	identity *overlay.CryptoIdentity
+	router   *overlay.Router
+	udpConn  *net.UDPConn
+	wsConn   *websocket.Conn
+	wsMu     sync.Mutex
 
-	connsMu    sync.RWMutex
-	conns      map[overlay.NodeID]*Conn
-	acceptCh   chan *Conn
+	connsMu  sync.RWMutex
+	conns    map[overlay.NodeID]*Conn
+	acceptCh chan *Conn
 
-	workerChs  []chan inboundFrame
-	ctx        context.Context
-	cancel     context.CancelFunc
-	wg         sync.WaitGroup
+	workerChs []chan inboundFrame
+	ctx       context.Context
+	cancel    context.CancelFunc
+	wg        sync.WaitGroup
+
+	// Lighthouse discovery / NAT traversal state
+	publicIPVal atomic.Value // string; observed public IP reported by Lighthouse
+	stunMapVal  atomic.Value // string; external UDP addr learned from Lighthouse STUN
+	stunRespCh  chan []byte
+	stunOnce    sync.Once
+	seedsMu     sync.RWMutex
+	seedUDP     map[overlay.NodeID]string
+	defaultRelaySet bool
+	signalOut   func(targetHex string, signal any) error
+
+	// Pion WebRTC state for Browser Peers (see webrtc.go)
+	rtcAPI *webrtc.API
+	rtcMu  sync.Mutex
+	rtcPeers map[overlay.NodeID]*rtcPeerState
+	pendingCands map[overlay.NodeID][]webrtc.ICECandidateInit
 }
 
 // Listen initializes a Native Peer node, generates its Ed25519 Crypto-ID, starts the
@@ -244,16 +327,23 @@ func Listen(cfg Config) (*Listener, error) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	l := &Listener{
-		cfg:       cfg,
-		identity:  id,
-		conns:     make(map[overlay.NodeID]*Conn),
-		acceptCh:  make(chan *Conn, 128),
-		workerChs: make([]chan inboundFrame, cfg.WorkerShards),
-		ctx:       ctx,
-		cancel:    cancel,
+		cfg:          cfg,
+		identity:     id,
+		conns:        make(map[overlay.NodeID]*Conn),
+		acceptCh:     make(chan *Conn, 128),
+		workerChs:    make([]chan inboundFrame, cfg.WorkerShards),
+		ctx:          ctx,
+		cancel:       cancel,
+		stunRespCh:   make(chan []byte, 4),
+		seedUDP:      make(map[overlay.NodeID]string),
+		rtcPeers:     make(map[overlay.NodeID]*rtcPeerState),
+		pendingCands: make(map[overlay.NodeID][]webrtc.ICECandidateInit),
 	}
+	l.publicIPVal.Store("")
+	l.rtcAPI = newWebRTCAPI()
 
 	l.router = overlay.NewRouter(id.NodeID, cfg.IsSuperNode, l.initiateBackgroundHolePunch)
+	l.signalOut = l.writeLighthouseSignal
 
 	for i := 0; i < cfg.WorkerShards; i++ {
 		l.workerChs[i] = make(chan inboundFrame, 1024)
@@ -286,6 +376,7 @@ func Listen(cfg Config) (*Listener, error) {
 
 	// Connect to Lighthouse if URL provided
 	if cfg.LighthouseURL != "" {
+		l.wg.Add(1)
 		go l.maintainLighthouseConnection()
 	}
 
@@ -303,6 +394,13 @@ func (l *Listener) UDPAddr() net.Addr {
 		return nil
 	}
 	return l.udpConn.LocalAddr()
+}
+
+// PeerUDPAddr returns the UDP endpoint advertised by Lighthouse for remoteID, if known.
+func (l *Listener) PeerUDPAddr(remoteID overlay.NodeID) string {
+	l.seedsMu.RLock()
+	defer l.seedsMu.RUnlock()
+	return l.seedUDP[remoteID]
 }
 
 // Accept waits for and returns the next incoming P2P KCP connection to this node (`lc.Accept()`).
@@ -338,6 +436,14 @@ func (l *Listener) Connect(remoteID overlay.NodeID) (*Conn, error) {
 	}
 	l.conns[remoteID] = c
 	l.connsMu.Unlock()
+
+	// If Lighthouse already told us this peer's UDP endpoint (seeds list), install it
+	// as a direct UDP link so the very first packet can go out without waiting.
+	if l.udpConn != nil {
+		if udpAddr := l.PeerUDPAddr(remoteID); udpAddr != "" {
+			_ = l.AddDirectUDPLink(remoteID, udpAddr)
+		}
+	}
 	return c, nil
 }
 
@@ -387,6 +493,10 @@ func (l *Listener) AttachWebRTCDataChannel(remoteID overlay.NodeID, dc WebRTCDat
 		remoteID: remoteID,
 		dc:       dc,
 	}
+	l.attachRTCLink(remoteID, link)
+}
+
+func (l *Listener) attachRTCLink(remoteID overlay.NodeID, link *rtcTransportLink) {
 	l.router.UpgradeToDirect(remoteID, link)
 	if l.cfg.IsSuperNode {
 		l.router.RegisterRelayRoute(remoteID, link)
@@ -421,6 +531,12 @@ func (l *Listener) Close() error {
 		_ = l.wsConn.Close()
 	}
 	l.wsMu.Unlock()
+	l.connsMu.Lock()
+	for _, c := range l.conns {
+		_ = c.Close()
+	}
+	l.connsMu.Unlock()
+	l.closeWebRTCPeers()
 	l.wg.Wait()
 	return nil
 }
@@ -440,6 +556,17 @@ func (l *Listener) readUDPLoop() {
 			}
 		}
 		if n < overlay.OverlayHeaderSize {
+			putPacketBuffer(buf)
+			continue
+		}
+		// Route STUN Binding Success responses (from Lighthouse STUN) to the
+		// NAT-mapping discovery goroutine instead of the overlay worker pool.
+		if n >= 20 && buf[0] == 0x01 && buf[1] == 0x01 && binary.BigEndian.Uint32(buf[4:8]) == 0x2112A442 {
+			cp := append([]byte(nil), buf[:n]...)
+			select {
+			case l.stunRespCh <- cp:
+			default:
+			}
 			putPacketBuffer(buf)
 			continue
 		}
@@ -486,7 +613,7 @@ func (l *Listener) processInboundFrame(frame inboundFrame) {
 	}
 
 	// Zero-copy stateless relay check if destination is another peer
-	deliverLocal, err := l.router.ForwardOrDeliver(frame.raw, time.Now())
+	deliverLocal, err := l.router.ForwardOrDeliverFrom(frame.raw, frame.from, time.Now())
 	if err != nil || !deliverLocal {
 		return
 	}
@@ -525,8 +652,22 @@ func (l *Listener) processInboundFrame(frame inboundFrame) {
 
 	case overlay.PacketTypeSignaling:
 		env, err := overlay.UnpackSignalingPacket(payload, hdr.Flags)
-		if err == nil && env.Action == "udp_probe" && env.UDPAddr != "" {
-			_ = l.AddDirectUDPLink(hdr.SrcNodeID, env.UDPAddr)
+		if err != nil {
+			return
+		}
+		switch env.Action {
+		case "udp_probe":
+			if env.UDPAddr != "" {
+				if err := l.AddDirectUDPLink(hdr.SrcNodeID, env.UDPAddr); err == nil {
+					// Tell the initiator our own advertised UDP endpoint so both sides
+					// hold a direct link after the symmetric probe.
+					l.sendHolePunchAck(hdr.SrcNodeID)
+				}
+			}
+		case "udp_probe_ack":
+			if env.UDPAddr != "" {
+				_ = l.AddDirectUDPLink(hdr.SrcNodeID, env.UDPAddr)
+			}
 		}
 
 	case overlay.PacketTypePingPong:
@@ -583,13 +724,19 @@ func (l *Listener) kcpUpdateTicker() {
 		select {
 		case <-ticker.C:
 			now := nowMillis()
-			l.connsMu.RLock()
-			for _, c := range l.conns {
-				if !c.closed.Load() {
-					c.kcp.Update(now)
+			l.connsMu.Lock()
+			for id, c := range l.conns {
+				if c.closed.Load() {
+					delete(l.conns, id)
+					continue
 				}
+				// Sample transport backpressure outside of KCPSession.mu.
+				if link, _ := l.router.PeekLink(c.remoteID); link != nil {
+					c.kcp.SetBackpressure(link.BufferedAmount())
+				}
+				c.kcp.Update(now)
 			}
-			l.connsMu.RUnlock()
+			l.connsMu.Unlock()
 		case <-l.ctx.Done():
 			return
 		}
@@ -602,7 +749,7 @@ func (l *Listener) initiateBackgroundHolePunch(targetID overlay.NodeID) {
 	}
 	env := overlay.SignalingEnvelope{
 		Action:  "udp_probe",
-		UDPAddr: l.udpConn.LocalAddr().String(),
+		UDPAddr: l.advertisedUDPAddr(),
 	}
 	pkt, err := overlay.PackSignalingPacket(l.identity.NodeID, targetID, env)
 	if err != nil {
@@ -614,16 +761,61 @@ func (l *Listener) initiateBackgroundHolePunch(targetID overlay.NodeID) {
 	}
 }
 
+func (l *Listener) sendHolePunchAck(targetID overlay.NodeID) {
+	if l.udpConn == nil {
+		return
+	}
+	env := overlay.SignalingEnvelope{
+		Action:  "udp_probe_ack",
+		UDPAddr: l.advertisedUDPAddr(),
+	}
+	pkt, err := overlay.PackSignalingPacket(l.identity.NodeID, targetID, env)
+	if err != nil {
+		return
+	}
+	link, _, err := l.router.SelectLink(targetID)
+	if err == nil && link != nil {
+		_ = link.SendRaw(pkt)
+	}
+}
+
+// advertisedUDPAddr returns the externally reachable UDP endpoint we advertise in
+// signaling: the STUN-reflected mapping when known, else publicIP:localPort.
+func (l *Listener) advertisedUDPAddr() string {
+	if l.udpConn == nil {
+		return ""
+	}
+	if v := l.stunMapVal.Load(); v != nil {
+		if s, _ := v.(string); s != "" {
+			return s
+		}
+	}
+	local := l.udpConn.LocalAddr().(*net.UDPAddr)
+	host := ""
+	if v := l.publicIPVal.Load(); v != nil {
+		host, _ = v.(string)
+	}
+	if host == "" {
+		if local.IP != nil && !local.IP.IsUnspecified() {
+			host = local.IP.String()
+		} else {
+			host = "127.0.0.1"
+		}
+	}
+	return net.JoinHostPort(host, strconv.Itoa(local.Port))
+}
+
 func (l *Listener) maintainLighthouseConnection() {
+	defer l.wg.Done()
 	for {
-		select {
-		case <-l.ctx.Done():
+		if l.ctx.Err() != nil {
 			return
-		default:
 		}
 		conn, _, err := websocket.DefaultDialer.Dial(l.cfg.LighthouseURL, http.Header{})
 		if err != nil {
-			time.Sleep(2 * time.Second)
+			if !l.sleepCtx(2 * time.Second) {
+				return
+			}
 			continue
 		}
 		l.wsMu.Lock()
@@ -634,28 +826,150 @@ func (l *Listener) maintainLighthouseConnection() {
 		if l.udpConn != nil {
 			udpAddr = l.udpConn.LocalAddr().String()
 		}
-		reg := map[string]any{
+		role := "native"
+		if l.cfg.IsSuperNode {
+			role = "supernode"
+		}
+		_ = l.writeLighthouseRaw(map[string]any{
 			"type":     "register",
 			"node_id":  l.identity.NodeID.String(),
-			"role":     "supernode",
+			"role":     role,
 			"udp_addr": udpAddr,
-		}
-		_ = conn.WriteJSON(reg)
+		})
+
+		done := make(chan struct{})
+		go l.lighthouseHeartbeatLoop(conn, done)
 
 		for {
 			_, msg, err := conn.ReadMessage()
 			if err != nil {
 				break
 			}
-			var evt map[string]any
-			if json.Unmarshal(msg, &evt) == nil {
-				if evt["type"] == "seeds" {
-					log.Printf("[NativePeer %s] Received seed list from Lighthouse", l.identity.NodeID)
-				}
+			l.handleLighthouseMessage(msg)
+		}
+		close(done)
+		_ = conn.Close()
+		l.wsMu.Lock()
+		if l.wsConn == conn {
+			l.wsConn = nil
+		}
+		l.wsMu.Unlock()
+		if !l.sleepCtx(2 * time.Second) {
+			return
+		}
+	}
+}
+
+func (l *Listener) sleepCtx(d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-l.ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
+func (l *Listener) lighthouseHeartbeatLoop(conn *websocket.Conn, done <-chan struct{}) {
+	ticker := time.NewTicker(20 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-done:
+			return
+		case <-l.ctx.Done():
+			return
+		case <-ticker.C:
+			l.wsMu.Lock()
+			if l.wsConn == conn {
+				_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+				_ = conn.WriteJSON(map[string]any{"type": "heartbeat"})
+			}
+			l.wsMu.Unlock()
+		}
+	}
+}
+
+func (l *Listener) writeLighthouseRaw(v any) error {
+	l.wsMu.Lock()
+	defer l.wsMu.Unlock()
+	if l.wsConn == nil {
+		return errors.New("native: lighthouse not connected")
+	}
+	_ = l.wsConn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	return l.wsConn.WriteJSON(v)
+}
+
+func (l *Listener) writeLighthouseSignal(targetHex string, signal any) error {
+	return l.writeLighthouseRaw(map[string]any{
+		"type":      "signal",
+		"target_id": targetHex,
+		"signal":    signal,
+	})
+}
+
+func (l *Listener) handleLighthouseMessage(raw []byte) {
+	var evt struct {
+		Type     string           `json:"type"`
+		PublicIP string           `json:"public_ip"`
+		StunUDP  string           `json:"stun_udp"`
+		Seeds    []lighthouseSeed `json:"seeds"`
+		FromID   string           `json:"from_id"`
+		Signal   json.RawMessage  `json:"signal"`
+	}
+	if err := json.Unmarshal(raw, &evt); err != nil {
+		return
+	}
+	switch evt.Type {
+	case "welcome", "seeds":
+		if evt.PublicIP != "" {
+			l.publicIPVal.Store(evt.PublicIP)
+		}
+		if evt.StunUDP != "" && l.udpConn != nil {
+			l.stunOnce.Do(func() {
+				go l.discoverExternalUDP(evt.StunUDP)
+			})
+		}
+		if len(evt.Seeds) > 0 {
+			l.applySeeds(evt.Seeds)
+		}
+	case "signal":
+		if evt.FromID != "" && len(evt.Signal) > 0 {
+			go l.handleLighthouseSignal(evt.FromID, evt.Signal)
+		}
+	}
+}
+
+// applySeeds consumes Lighthouse seed candidates: every native endpoint with an
+// advertised UDP address is installed as a direct UDP link, and the first SuperNode
+// becomes the 0-RTT default relay for destinations that are not yet known.
+func (l *Listener) applySeeds(seeds []lighthouseSeed) {
+	if l.udpConn == nil {
+		return
+	}
+	for _, s := range seeds {
+		id, err := overlay.ParseNodeID(s.NodeID)
+		if err != nil || id == l.identity.NodeID || s.UDPAddr == "" {
+			continue
+		}
+		l.seedsMu.Lock()
+		l.seedUDP[id] = s.UDPAddr
+		l.seedsMu.Unlock()
+
+		_ = l.AddDirectUDPLink(id, s.UDPAddr)
+		if s.Role == "supernode" {
+			l.seedsMu.Lock()
+			if !l.defaultRelaySet {
+				l.defaultRelaySet = true
+				l.seedsMu.Unlock()
+				_ = l.SetDefaultUDPRelay(id, s.UDPAddr)
+			} else {
+				l.seedsMu.Unlock()
 			}
 		}
-		time.Sleep(2 * time.Second)
 	}
+	log.Printf("[NativePeer %s] Applied %d Lighthouse seed(s)", l.identity.NodeID, len(seeds))
 }
 
 // WebRTCDataChannelAdapter abstracts a Pion or Browser WebRTC DataChannel configured with
@@ -672,12 +986,12 @@ type udpTransportLink struct {
 	remoteID overlay.NodeID
 }
 
-func (u *udpTransportLink) ID() string                 { return fmt.Sprintf("udp://%s", u.raddr.String()) }
+func (u *udpTransportLink) ID() string                   { return fmt.Sprintf("udp://%s", u.raddr.String()) }
 func (u *udpTransportLink) RemoteNodeID() overlay.NodeID { return u.remoteID }
-func (u *udpTransportLink) Type() overlay.LinkType     { return overlay.LinkTypeDirectUDP }
-func (u *udpTransportLink) BufferedAmount() int        { return 0 }
-func (u *udpTransportLink) RTT() time.Duration         { return 5 * time.Millisecond }
-func (u *udpTransportLink) Close() error               { return nil }
+func (u *udpTransportLink) Type() overlay.LinkType       { return overlay.LinkTypeDirectUDP }
+func (u *udpTransportLink) BufferedAmount() int          { return 0 }
+func (u *udpTransportLink) RTT() time.Duration           { return 5 * time.Millisecond }
+func (u *udpTransportLink) Close() error                 { return nil }
 func (u *udpTransportLink) SendRaw(pkt []byte) error {
 	_, err := u.conn.WriteToUDP(pkt, u.raddr)
 	return err
@@ -688,13 +1002,13 @@ type rtcTransportLink struct {
 	dc       WebRTCDataChannelAdapter
 }
 
-func (r *rtcTransportLink) ID() string                 { return fmt.Sprintf("rtc://%s", r.remoteID.String()) }
+func (r *rtcTransportLink) ID() string                   { return fmt.Sprintf("rtc://%s", r.remoteID.String()) }
 func (r *rtcTransportLink) RemoteNodeID() overlay.NodeID { return r.remoteID }
-func (r *rtcTransportLink) Type() overlay.LinkType     { return overlay.LinkTypeDirectRTC }
-func (r *rtcTransportLink) BufferedAmount() int        { return int(r.dc.BufferedAmount()) }
-func (r *rtcTransportLink) RTT() time.Duration         { return 10 * time.Millisecond }
-func (r *rtcTransportLink) Close() error               { return r.dc.Close() }
-func (r *rtcTransportLink) SendRaw(pkt []byte) error   { return r.dc.Send(pkt) }
+func (r *rtcTransportLink) Type() overlay.LinkType       { return overlay.LinkTypeDirectRTC }
+func (r *rtcTransportLink) BufferedAmount() int          { return int(r.dc.BufferedAmount()) }
+func (r *rtcTransportLink) RTT() time.Duration           { return 10 * time.Millisecond }
+func (r *rtcTransportLink) Close() error                 { return r.dc.Close() }
+func (r *rtcTransportLink) SendRaw(pkt []byte) error     { return r.dc.Send(pkt) }
 
 var processStart = time.Now()
 

@@ -135,115 +135,328 @@ export function formatNodeIdHex(big) {
 /**
  * Compresses SDP strings before in-band signaling transmission by stripping redundant
  * audio/video codec attributes (since we only use an unordered RTCDataChannel).
+ * Mirrors Go overlay.CompactSignalingSDP byte-for-byte (trimmed lines, skipped empty
+ * lines, trailing "\n" when non-empty).
  */
 export function compactSignalingSDP(sdp) {
   if (!sdp) return "";
-  return sdp
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(
-      (l) =>
-        l.length > 0 &&
-        !l.startsWith("a=rtpmap:") &&
-        !l.startsWith("a=fmtp:") &&
-        !l.startsWith("a=rtcp-fb:") &&
-        !l.startsWith("a=extmap:")
-    )
-    .join("\n");
+  const kept = [];
+  for (const raw of sdp.split(/\r?\n/)) {
+    const l = raw.trim();
+    if (l.length === 0) continue;
+    if (
+      l.startsWith("a=rtpmap:") ||
+      l.startsWith("a=fmtp:") ||
+      l.startsWith("a=rtcp-fb:") ||
+      l.startsWith("a=extmap:")
+    ) {
+      continue;
+    }
+    kept.push(l);
+  }
+  return kept.length > 0 ? kept.join("\n") + "\n" : "";
+}
+
+// ============================================================================
+// Real SHA-256 + ChaCha20-Poly1305 (RFC 8439), pure JS so the exact same cipher
+// as Go's golang.org/x/crypto/chacha20poly1305 runs inside a Web Worker.
+// ============================================================================
+
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+function rotr32(v, n) {
+  return ((v >>> n) | (v << (32 - n))) >>> 0;
+}
+
+/** Synchronous SHA-256 (FIPS 180-4). */
+export function sha256(data) {
+  const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+  const paddedLen = ((bytes.length + 9 + 63) >> 6) << 6;
+  const padded = new Uint8Array(paddedLen);
+  padded.set(bytes);
+  padded[bytes.length] = 0x80;
+  const dv = new DataView(padded.buffer);
+  const bitLenHi = Math.floor(bytes.length / 0x20000000);
+  const bitLenLo = (bytes.length << 3) >>> 0;
+  dv.setUint32(paddedLen - 8, bitLenHi, false);
+  dv.setUint32(paddedLen - 4, bitLenLo, false);
+
+  let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
+  let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+  const w = new Uint32Array(64);
+  for (let off = 0; off < paddedLen; off += 64) {
+    for (let i = 0; i < 16; i++) w[i] = dv.getUint32(off + i * 4, false);
+    for (let i = 16; i < 64; i++) {
+      const s0 = rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^ (w[i - 15] >>> 3);
+      const s1 = rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+    let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+    for (let i = 0; i < 64; i++) {
+      const S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+      const S0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) >>> 0;
+      h = g; g = f; f = e; e = (d + t1) >>> 0;
+      d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+    }
+    h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+  }
+  const out = new Uint8Array(32);
+  const odv = new DataView(out.buffer);
+  odv.setUint32(0, h0, false); odv.setUint32(4, h1, false);
+  odv.setUint32(8, h2, false); odv.setUint32(12, h3, false);
+  odv.setUint32(16, h4, false); odv.setUint32(20, h5, false);
+  odv.setUint32(24, h6, false); odv.setUint32(28, h7, false);
+  return out;
+}
+
+function rotl32(v, n) {
+  return ((v << n) | (v >>> (32 - n))) >>> 0;
+}
+
+function chachaQuarterRound(x, a, b, c, d) {
+  x[a] = (x[a] + x[b]) >>> 0; x[d] = rotl32(x[d] ^ x[a], 16);
+  x[c] = (x[c] + x[d]) >>> 0; x[b] = rotl32(x[b] ^ x[c], 12);
+  x[a] = (x[a] + x[b]) >>> 0; x[d] = rotl32(x[d] ^ x[a], 8);
+  x[c] = (x[c] + x[d]) >>> 0; x[b] = rotl32(x[b] ^ x[c], 7);
+}
+
+function chacha20BlockInto(key, counter, nonce, out64) {
+  const kv = new DataView(key.buffer, key.byteOffset, key.byteLength);
+  const nv = new DataView(nonce.buffer, nonce.byteOffset, nonce.byteLength);
+  const s = new Uint32Array(16);
+  s[0] = 0x61707865; s[1] = 0x3320646e; s[2] = 0x79622d32; s[3] = 0x6b206574;
+  for (let i = 0; i < 8; i++) s[4 + i] = kv.getUint32(i * 4, true);
+  s[12] = counter >>> 0;
+  s[13] = nv.getUint32(0, true);
+  s[14] = nv.getUint32(4, true);
+  s[15] = nv.getUint32(8, true);
+  const x = new Uint32Array(16);
+  x.set(s);
+  for (let i = 0; i < 10; i++) {
+    chachaQuarterRound(x, 0, 4, 8, 12);
+    chachaQuarterRound(x, 1, 5, 9, 13);
+    chachaQuarterRound(x, 2, 6, 10, 14);
+    chachaQuarterRound(x, 3, 7, 11, 15);
+    chachaQuarterRound(x, 0, 5, 10, 15);
+    chachaQuarterRound(x, 1, 6, 11, 12);
+    chachaQuarterRound(x, 2, 7, 8, 13);
+    chachaQuarterRound(x, 3, 4, 9, 14);
+  }
+  const ov = new DataView(out64.buffer, out64.byteOffset, out64.byteLength);
+  for (let i = 0; i < 16; i++) ov.setUint32(i * 4, (x[i] + s[i]) >>> 0, true);
+}
+
+function chacha20XOR(key, counterStart, nonce, input, output) {
+  const block = new Uint8Array(64);
+  for (let off = 0, counter = counterStart; off < input.length; off += 64, counter++) {
+    chacha20BlockInto(key, counter, nonce, block);
+    const n = Math.min(64, input.length - off);
+    for (let i = 0; i < n; i++) output[off + i] = input[off + i] ^ block[i];
+  }
+}
+
+function bytesToLEBigInt(bytes) {
+  let r = 0n;
+  for (let i = bytes.length - 1; i >= 0; i--) r = (r << 8n) | BigInt(bytes[i]);
+  return r;
+}
+
+function leBigIntToBytes(value, len) {
+  const out = new Uint8Array(len);
+  let v = value;
+  for (let i = 0; i < len; i++) {
+    out[i] = Number(v & 0xffn);
+    v >>= 8n;
+  }
+  return out;
+}
+
+function poly1305MAC(key32, msg) {
+  const rBytes = new Uint8Array(key32.subarray(0, 16));
+  rBytes[3] &= 15; rBytes[7] &= 15; rBytes[11] &= 15; rBytes[15] &= 15;
+  rBytes[4] &= 252; rBytes[8] &= 252; rBytes[12] &= 252;
+  const r = bytesToLEBigInt(rBytes);
+  const s = bytesToLEBigInt(key32.subarray(16, 32));
+  const p = (1n << 130n) - 5n;
+  let acc = 0n;
+  for (let off = 0; off < msg.length; off += 16) {
+    const chunk = msg.subarray(off, Math.min(off + 16, msg.length));
+    const block = new Uint8Array(chunk.length + 1);
+    block.set(chunk);
+    block[chunk.length] = 1;
+    acc = ((acc + bytesToLEBigInt(block)) * r) % p;
+  }
+  acc = (acc + s) & ((1n << 128n) - 1n);
+  return leBigIntToBytes(acc, 16);
+}
+
+function writeLE64(arr, off, value) {
+  let v = BigInt(value);
+  for (let i = 0; i < 8; i++) {
+    arr[off + i] = Number(v & 0xffn);
+    v >>= 8n;
+  }
+}
+
+function buildAEADMacData(aad, ciphertext) {
+  const padA = (16 - (aad.length % 16)) % 16;
+  const padC = (16 - (ciphertext.length % 16)) % 16;
+  const mac = new Uint8Array(aad.length + padA + ciphertext.length + padC + 16);
+  let o = 0;
+  mac.set(aad, o); o += aad.length + padA;
+  mac.set(ciphertext, o); o += ciphertext.length + padC;
+  writeLE64(mac, o, aad.length);
+  writeLE64(mac, o + 8, ciphertext.length);
+  return mac;
+}
+
+/** RFC 8439 AEAD_CHACHA20_POLY1305 seal; returns ciphertext || 16-byte tag. */
+export function chacha20Poly1305Seal(key, nonce, aad, plaintext) {
+  const block0 = new Uint8Array(64);
+  chacha20BlockInto(key, 0, nonce, block0);
+  const otk = block0.slice(0, 32);
+  const ciphertext = new Uint8Array(plaintext.length);
+  chacha20XOR(key, 1, nonce, plaintext, ciphertext);
+  const tag = poly1305MAC(otk, buildAEADMacData(aad, ciphertext));
+  const out = new Uint8Array(ciphertext.length + 16);
+  out.set(ciphertext, 0);
+  out.set(tag, ciphertext.length);
+  return out;
+}
+
+function constantTimeEqual16(a, b) {
+  let diff = 0;
+  for (let i = 0; i < 16; i++) diff |= a[i] ^ b[i];
+  return diff === 0;
+}
+
+/** RFC 8439 AEAD_CHACHA20_POLY1305 open; input is ciphertext || 16-byte tag. */
+export function chacha20Poly1305Open(key, nonce, aad, sealed) {
+  if (sealed.length < 16) throw new Error("E2EE: ciphertext shorter than Poly1305 tag");
+  const ctLen = sealed.length - 16;
+  const ciphertext = sealed.subarray(0, ctLen);
+  const tag = sealed.subarray(ctLen);
+  const block0 = new Uint8Array(64);
+  chacha20BlockInto(key, 0, nonce, block0);
+  const otk = block0.slice(0, 32);
+  const expectedTag = poly1305MAC(otk, buildAEADMacData(aad, ciphertext));
+  if (!constantTimeEqual16(tag, expectedTag)) {
+    throw new Error("E2EE: ChaCha20-Poly1305 authentication failed");
+  }
+  const plaintext = new Uint8Array(ctLen);
+  chacha20XOR(key, 1, nonce, ciphertext, plaintext);
+  return plaintext;
+}
+
+function setBE64(arr, off, big) {
+  const dv = new DataView(arr.buffer, arr.byteOffset, arr.byteLength);
+  dv.setBigUint64(off, big & 0xffffffffffffffffn, false);
 }
 
 /**
- * Lightweight deterministic stream cipher + 16-byte authentication tag for 0-RTT
- * E2EE inside the Worker (prevents intermediate relays from reading KCP payloads).
+ * 0-RTT E2EE session matching Go overlay.NewZeroRTTSession() + E2EESession.Seal/Open
+ * byte-for-byte:
+ *   key         = SHA-256(minID_BE8 || maxID_BE8 || UTF8(secret))
+ *   nonce[0:4]  = BE32(low 32 bits of SrcNodeID)
+ *   nonce[4:12] = kcpFrame[8:16] with nonce[4] ^= kcpFrame[4] (KCP cmd)
+ *   aad         = SrcNodeID_BE8 || DstNodeID_BE8 || kcpFrame[0:16]
+ *   ciphertext  = kcpFrame[0:16] || AEAD.Seal(kcpFrame[16:])
+ *
+ * Constructor is oriented like the local peer: (selfNodeId, remoteNodeId). seal() encrypts
+ * self -> remote, open() decrypts remote -> self.
  */
 export class ZeroRTTE2EE {
-  constructor(srcNodeId, dstNodeId, secret = "default-p2p-overlay-cluster-secret") {
-    const a = toNodeIdBigInt(srcNodeId);
-    const b = toNodeIdBigInt(dstNodeId);
-    const minId = a < b ? a : b;
-    const maxId = a < b ? b : a;
-    this.keyBytes = deriveKeyStreamSeed(minId, maxId, secret);
+  constructor(selfNodeId, remoteNodeId, secret = "default-p2p-overlay-cluster-secret") {
+    this.selfBig = toNodeIdBigInt(selfNodeId);
+    this.remoteBig = toNodeIdBigInt(remoteNodeId);
+    const minId = this.selfBig < this.remoteBig ? this.selfBig : this.remoteBig;
+    const maxId = this.selfBig < this.remoteBig ? this.remoteBig : this.selfBig;
+    const secretBytes = new TextEncoder().encode(secret);
+    const material = new Uint8Array(16 + secretBytes.length);
+    setBE64(material, 0, minId);
+    setBE64(material, 8, maxId);
+    material.set(secretBytes, 16);
+    this.key = sha256(material);
+  }
+
+  _nonce(frame, srcBig) {
+    const nonce = new Uint8Array(12);
+    const dv = new DataView(nonce.buffer);
+    dv.setUint32(0, Number(srcBig & 0xffffffffn), false);
+    nonce.set(frame.subarray(8, 16), 4);
+    nonce[4] ^= frame[4];
+    return nonce;
+  }
+
+  _aad(frame, srcBig, dstBig) {
+    const aad = new Uint8Array(32);
+    setBE64(aad, 0, srcBig);
+    setBE64(aad, 8, dstBig);
+    aad.set(frame.subarray(0, 16), 16);
+    return aad;
   }
 
   seal(kcpFrame) {
-    const out = new Uint8Array(kcpFrame.byteLength + E2EE_TAG_SIZE);
-    // Preserve first 16 bytes (conv, cmd, frg, wnd, ts, sn) as nonce header carrier
-    out.set(kcpFrame.subarray(0, Math.min(16, kcpFrame.byteLength)), 0);
-    const nonceA = kcpFrame.length >= 12 ? readU32LE(kcpFrame, 8) : 0x13579bdf;
-    const nonceB = kcpFrame.length >= 16 ? readU32LE(kcpFrame, 12) : 0x2468ace0;
-
-    let mac0 = (nonceA ^ 0x9e3779b9) >>> 0;
-    let mac1 = (nonceB ^ 0x85ebca6b) >>> 0;
-
-    for (let i = 16; i < kcpFrame.byteLength; i++) {
-      const mask = (this.keyBytes[i & 31] ^ ((nonceA + i * 31) & 0xff) ^ ((nonceB >> (i & 7)) & 0xff)) & 0xff;
-      const enc = kcpFrame[i] ^ mask;
-      out[i] = enc;
-      mac0 = Math.imul(mac0 ^ enc, 0x85ebca6b) >>> 0;
-      mac1 = Math.imul(mac1 ^ ((enc + i) & 0xff), 0xc2b2ae35) >>> 0;
+    if (kcpFrame.byteLength < 16) {
+      throw new Error("E2EE: frame shorter than 16-byte header carrier");
     }
-
-    const tagOffset = kcpFrame.byteLength;
-    const tagView = new DataView(out.buffer, out.byteOffset + tagOffset, E2EE_TAG_SIZE);
-    tagView.setUint32(0, mac0, true);
-    tagView.setUint32(4, mac1, true);
-    tagView.setUint32(8, (mac0 ^ 0xa5a5a5a5) >>> 0, true);
-    tagView.setUint32(12, (mac1 ^ 0x5a5a5a5a) >>> 0, true);
+    const nonce = this._nonce(kcpFrame, this.selfBig);
+    const aad = this._aad(kcpFrame, this.selfBig, this.remoteBig);
+    const sealedTail = chacha20Poly1305Seal(this.key, nonce, aad, kcpFrame.subarray(16));
+    const out = new Uint8Array(16 + sealedTail.byteLength);
+    out.set(kcpFrame.subarray(0, 16), 0);
+    out.set(sealedTail, 16);
     return out;
   }
 
   open(cipherFrame) {
     if (cipherFrame.byteLength < 16 + E2EE_TAG_SIZE) {
-      throw new Error("E2EE frame too short");
+      throw new Error("E2EE: frame shorter than 16-byte header + 16-byte tag");
     }
-    const dataLen = cipherFrame.byteLength - E2EE_TAG_SIZE;
-    const out = new Uint8Array(dataLen);
+    const nonce = this._nonce(cipherFrame, this.remoteBig);
+    const aad = this._aad(cipherFrame, this.remoteBig, this.selfBig);
+    const tail = chacha20Poly1305Open(this.key, nonce, aad, cipherFrame.subarray(16));
+    const out = new Uint8Array(16 + tail.length);
     out.set(cipherFrame.subarray(0, 16), 0);
-
-    const nonceA = readU32LE(cipherFrame, 8);
-    const nonceB = readU32LE(cipherFrame, 12);
-    let mac0 = (nonceA ^ 0x9e3779b9) >>> 0;
-    let mac1 = (nonceB ^ 0x85ebca6b) >>> 0;
-
-    for (let i = 16; i < dataLen; i++) {
-      const enc = cipherFrame[i];
-      mac0 = Math.imul(mac0 ^ enc, 0x85ebca6b) >>> 0;
-      mac1 = Math.imul(mac1 ^ ((enc + i) & 0xff), 0xc2b2ae35) >>> 0;
-      const mask = (this.keyBytes[i & 31] ^ ((nonceA + i * 31) & 0xff) ^ ((nonceB >> (i & 7)) & 0xff)) & 0xff;
-      out[i] = enc ^ mask;
-    }
-
-    const tagView = new DataView(cipherFrame.buffer, cipherFrame.byteOffset + dataLen, E2EE_TAG_SIZE);
-    if (tagView.getUint32(0, true) !== mac0 || tagView.getUint32(4, true) !== mac1) {
-      throw new Error("E2EE Poly1305/MAC authentication failed");
-    }
+    out.set(tail, 16);
     return out;
   }
 }
 
-function deriveKeyStreamSeed(minId, maxId, secret) {
-  const seed = new Uint8Array(32);
-  let h = 2166136261 >>> 0;
-  const str = `${minId.toString(16)}:${maxId.toString(16)}:${secret}`;
-  for (let i = 0; i < str.length; i++) {
-    h = Math.imul(h ^ str.charCodeAt(i), 16777619) >>> 0;
-    seed[i & 31] = (seed[i & 31] ^ (h & 0xff)) & 0xff;
-  }
-  for (let i = 0; i < 32; i++) {
-    h = Math.imul(h ^ (i + 17), 0x85ebca6b) >>> 0;
-    seed[i] = (seed[i] ^ (h & 0xff)) & 0xff;
-  }
-  return seed;
+/** Raw-Deflate (RFC 1951) compression via Web Streams; compatible with Go compress/flate. */
+export async function deflateRaw(bytes) {
+  const stream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(bytes);
+      controller.close();
+    },
+  }).pipeThrough(new CompressionStream("deflate-raw"));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
 }
 
-function readU32LE(buf, offset) {
-  return (
-    (buf[offset] |
-      (buf[offset + 1] << 8) |
-      (buf[offset + 2] << 16) |
-      (buf[offset + 3] << 24)) >>>
-    0
-  );
+/** Inflate a raw-Deflate stream produced by Go overlay.CompressSignalingSDP. */
+export async function inflateRaw(bytes) {
+  const stream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(bytes);
+      controller.close();
+    },
+  }).pipeThrough(new DecompressionStream("deflate-raw"));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
 }
 
 /**
